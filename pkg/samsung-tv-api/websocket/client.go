@@ -1,27 +1,42 @@
 package websocket
 
 import (
+	"context"
 	"crypto/tls"
-	"encoding/json"
+	"errors"
 	"fmt"
-	"github.com/stephensli/samsung-tv-api/pkg/samsung-tv-api/keys"
-	"golang.org/x/net/websocket"
 	"log"
 	"net"
 	"net/url"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
+
+	"github.com/stephensli/samsung-tv-api/pkg/samsung-tv-api/keys"
+	"golang.org/x/net/websocket"
+)
+
+const (
+	pairingTimeout = 30 * time.Second
+	commandTimeout = 5 * time.Second
+)
+
+var (
+	// ErrNotConnected indicates that no paired WebSocket is open.
+	ErrNotConnected = errors.New("TV WebSocket is not connected")
+	// ErrPairingDenied indicates that the TV rejected the pairing request.
+	ErrPairingDenied = errors.New("TV denied WebSocket pairing")
 )
 
 type SamsungWebsocket struct {
-	BaseUrl         func(string) *url.URL
-	KeyPressDelay   int
-	conn            *websocket.Conn
-	readMutex       sync.Mutex
-	writeMutex      sync.Mutex
-	isReadWriteMode int32
+	BaseUrl       func(string) *url.URL
+	KeyPressDelay int
+	// TLSConfig is optional. By default, wss verifies the peer against the
+	// system trust store.
+	TLSConfig *tls.Config
+
+	mu   sync.Mutex // Serializes connection lifecycle and command I/O.
+	conn *websocket.Conn
 }
 
 type Request struct {
@@ -29,109 +44,97 @@ type Request struct {
 	Params map[string]interface{} `json:"params"`
 }
 
-// OpenConnection will attempt to open a websocket connection with the TV.
-// Reading the connecting JSON response from the TV.
-//
-// This will disable TLS validation on the self-signed certificate created
-// and managed by the TV.
+// OpenConnection opens a WebSocket and waits up to 30 seconds for the TV to
+// confirm pairing. The socket is usable only after pairing succeeds.
 func (s *SamsungWebsocket) OpenConnection() (*ConnectionResponse, error) {
-	if s.conn != nil {
-		_ = s.conn.Close()
-		s.conn = nil
-	}
-
-	s.readMutex = sync.Mutex{}
-	s.writeMutex = sync.Mutex{}
-
-	origin := "http://localhost/"
-	u := s.BaseUrl("samsung.remote.control").String()
-
-	config, _ := websocket.NewConfig(u, origin)
-	config.TlsConfig = &tls.Config{InsecureSkipVerify: true}
-	config.Dialer = &net.Dialer{Timeout: time.Millisecond * 200}
-
-	ws, err := websocket.DialConfig(config)
-
-	if err != nil {
-		return nil, err
-	}
-
-	s.conn = ws
-
-	var val ConnectionResponse
-	readErr := s.readJSON(&val)
-
-	return &val, readErr
+	return s.openConnection(pairingTimeout)
 }
 
-// sendJSONReceiveJSON will attempt to first send the command to the websocket server (TV)
-// and then receive content back from the TV, unmarshalling the response to the output
-// interface.
-func (s *SamsungWebsocket) sendJSONReceiveJSON(command interface{}, output interface{}) error {
-	s.writeMutex.Lock()
-	s.readMutex.Lock()
+func (s *SamsungWebsocket) openConnection(timeout time.Duration) (*ConnectionResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
-	atomic.AddInt32(&s.isReadWriteMode, 1)
+	_ = s.closeConnection()
 
+	if s.BaseUrl == nil {
+		return nil, errors.New("TV WebSocket URL is not configured")
+	}
+	config, err := websocket.NewConfig(s.BaseUrl("samsung.remote.control").String(), "http://localhost/")
+	if err != nil {
+		return nil, errors.New("invalid TV WebSocket URL")
+	}
+	config.TlsConfig = s.TLSConfig
+	config.Dialer = &net.Dialer{Timeout: commandTimeout}
+
+	deadline := time.Now().Add(timeout)
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+
+	ws, err := config.DialContext(ctx)
+	if err != nil {
+		// DialError includes the entire URL, including the pairing token.
+		var dialErr *websocket.DialError
+		if errors.As(err, &dialErr) {
+			err = dialErr.Err
+		}
+		return nil, fmt.Errorf("dial TV WebSocket: %w", err)
+	}
 	defer func() {
-		atomic.AddInt32(&s.isReadWriteMode, -1)
-		s.writeMutex.Unlock()
-		s.readMutex.Unlock()
+		if s.conn == nil {
+			_ = ws.Close()
+		}
 	}()
 
-	err := s.sendJSON(command)
-
-	if err != nil {
-		return err
+	if err := ws.SetDeadline(deadline); err != nil {
+		return nil, err
 	}
-
-	return s.readJSON(output)
+	for {
+		var response ConnectionResponse
+		if err := websocket.JSON.Receive(ws, &response); err != nil {
+			return nil, fmt.Errorf("read TV pairing response: %w", err)
+		}
+		switch response.Event {
+		case "ms.channel.connect":
+			s.conn = ws
+			return &response, nil
+		case "ms.channel.unauthorized":
+			return nil, ErrPairingDenied
+		case "ed.edenTV.update", "ms.voiceApp.hide", "ms.remote.touchEnable", "ms.remote.touchDisable":
+			// Some models send notifications before confirming pairing.
+			continue
+		default:
+			return nil, fmt.Errorf("unexpected TV pairing event %q", response.Event)
+		}
+	}
 }
 
-// sendJSON will convert the provided command interface to JSON and then
-// into a byte array stream, sending it to the server.
+func (s *SamsungWebsocket) sendJSONReceiveJSON(command interface{}, output interface{}) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.conn == nil {
+		return ErrNotConnected
+	}
+	if err := s.conn.SetDeadline(time.Now().Add(commandTimeout)); err != nil {
+		return err
+	}
+	if err := websocket.JSON.Send(s.conn, command); err != nil {
+		return err
+	}
+	return websocket.JSON.Receive(s.conn, output)
+}
+
 func (s *SamsungWebsocket) sendJSON(command interface{}) error {
-	if atomic.LoadInt32(&s.isReadWriteMode) != 1 {
-		s.writeMutex.Lock()
-		defer s.writeMutex.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.conn == nil {
+		return ErrNotConnected
 	}
-
-	msg, err := json.Marshal(command)
-
-	if err != nil {
+	if err := s.conn.SetWriteDeadline(time.Now().Add(commandTimeout)); err != nil {
 		return err
 	}
-
-	_, err = s.conn.Write(msg)
-
-	return err
-}
-
-// read will read the next frame of data from the websocket.
-// Returning the byte array back.
-func (s *SamsungWebsocket) read() ([]byte, error) {
-	if atomic.LoadInt32(&s.isReadWriteMode) != 1 {
-		fmt.Println("atomic read lock not set, locking read", atomic.LoadInt32(&s.isReadWriteMode))
-		s.readMutex.Lock()
-		defer s.readMutex.Unlock()
-	}
-
-	var data []byte
-	err := websocket.Message.Receive(s.conn, &data)
-
-	return data, err
-}
-
-// readJSON will read the next frame of data from the websocket and attempt
-// to convert the content to JSON and unmarshal to the given type.
-func (s *SamsungWebsocket) readJSON(val interface{}) error {
-	msg, err := s.read()
-
-	if err != nil {
-		return err
-	}
-
-	return json.Unmarshal(msg, val)
+	return websocket.JSON.Send(s.conn, command)
 }
 
 // GetApplicationsList will request the TV to send over the listed applications
@@ -165,8 +168,8 @@ func (s *SamsungWebsocket) GetApplicationsList() (ApplicationsResponse, error) {
 // by using the provided application id.
 //
 // TODO
-// 	* This requires to be tested, it has not been ran to close any applications yet.
-// 	* This has to been tested with any bad input, should be regarded as not stable.
+//   - This requires to be tested, it has not been ran to close any applications yet.
+//   - This has to been tested with any bad input, should be regarded as not stable.
 func (s *SamsungWebsocket) RunApplication(appId, appType, metaTag string) error {
 	log.Printf("Running application %s via ws api\n", appId)
 
@@ -195,7 +198,7 @@ func (s *SamsungWebsocket) RunApplication(appId, appType, metaTag string) error 
 // SendClick will command the TV to perform a click on a given key.
 //
 // TODO
-// 	* This has to been tested with any bad input, should be regarded as not stable.
+//   - This has to been tested with any bad input, should be regarded as not stable.
 func (s *SamsungWebsocket) SendClick(key string) error {
 	return s.SendKey(key, 1, "Click")
 }
@@ -204,7 +207,7 @@ func (s *SamsungWebsocket) SendClick(key string) error {
 // could include bing a click.
 //
 // TODO
-// 	* This has to been tested with any bad input, should be regarded as not stable.
+//   - This has to been tested with any bad input, should be regarded as not stable.
 func (s *SamsungWebsocket) SendKey(key string, times int, cmd string) error {
 
 	if cmd == "" {
@@ -242,8 +245,8 @@ func (s *SamsungWebsocket) SendKey(key string, times int, cmd string) error {
 // seconds until commanding the TV to release that given key again.
 //
 // TODO
-// 	* This requires to be tested, it has not been ran to close any applications yet.
-// 	* This has to been tested with any bad input, should be regarded as not stable.
+//   - This requires to be tested, it has not been ran to close any applications yet.
+//   - This has to been tested with any bad input, should be regarded as not stable.
 func (s *SamsungWebsocket) HoldKey(key string, seconds int) error {
 	log.Printf("Sending hold key %s for %d seconds via ws api\n", key, seconds)
 
@@ -269,7 +272,7 @@ func (s *SamsungWebsocket) HoldKey(key string, seconds int) error {
 // send these key presses to the TV. Ensuring to send enter after completion.
 //
 // TODO
-// 	* This has to been tested with any bad input, should be regarded as not stable.
+//   - This has to been tested with any bad input, should be regarded as not stable.
 func (s *SamsungWebsocket) ChangeChannel(channel string) error {
 	split := strings.Split(channel, "")
 
@@ -287,8 +290,8 @@ func (s *SamsungWebsocket) ChangeChannel(channel string) error {
 // over the provided duration.
 //
 // TODO
-// 	* This requires to be tested, it has not been ran to close any applications yet.
-// 	* This has to been tested with any bad input, should be regarded as not stable.
+//   - This requires to be tested, it has not been ran to close any applications yet.
+//   - This has to been tested with any bad input, should be regarded as not stable.
 func (s *SamsungWebsocket) MoveCursor(x, y, duration int) error {
 	log.Printf("Sending move Cursor to x: %d, y: %d for duration %d via ws api\n", x, y, duration)
 
@@ -311,8 +314,8 @@ func (s *SamsungWebsocket) MoveCursor(x, y, duration int) error {
 // OpenBrowser will command the TV to open a given URL within the browser.
 //
 // TODO
-// 	* This requires to be tested, it has not been ran to close any applications yet.
-// 	* This has to been tested with any bad input, should be regarded as not stable.
+//   - This requires to be tested, it has not been ran to close any applications yet.
+//   - This has to been tested with any bad input, should be regarded as not stable.
 func (s *SamsungWebsocket) OpenBrowser(url string) error {
 	log.Printf("opening browser to url: %s via ws api\n", url)
 	return s.RunApplication("org.tizen.browser", "NATIVE_LAUNCH", url)
@@ -321,7 +324,7 @@ func (s *SamsungWebsocket) OpenBrowser(url string) error {
 // Power will send the keys.Power key which will attempt to turn off or on
 //
 // TODO
-// 	* This requires to be tested, it has not been ran to close any applications yet.
+//   - This requires to be tested, it has not been ran to close any applications yet.
 func (s *SamsungWebsocket) Power() error {
 	return s.SendClick(keys.Power)
 }
@@ -330,7 +333,7 @@ func (s *SamsungWebsocket) Power() error {
 // the TV if and only if its on on and a legacy TV. Otherwise, use Power Toggle.
 //
 // TODO
-// 	* This requires to be tested, it has not been ran to close any applications yet.
+//   - This requires to be tested, it has not been ran to close any applications yet.
 func (s *SamsungWebsocket) PowerOff() error {
 	return s.SendClick(keys.PowerOff)
 }
@@ -339,11 +342,25 @@ func (s *SamsungWebsocket) PowerOff() error {
 // the TV if and only if its on standby and a legacy TV. Otherwise, use Power Toggle.
 //
 // TODO
-// 	* This requires to be tested, it has not been ran to close any applications yet.
+//   - This requires to be tested, it has not been ran to close any applications yet.
 func (s *SamsungWebsocket) PowerOn() error {
 	return s.SendClick(keys.PowerOn)
 }
 
+// Disconnect closes the paired connection. It is safe to call it when disconnected.
 func (s *SamsungWebsocket) Disconnect() error {
-	return s.conn.Close()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closeConnection()
+}
+
+// closeConnection requires mu to be held.
+func (s *SamsungWebsocket) closeConnection() error {
+	conn := s.conn
+	if conn == nil {
+		return nil
+	}
+	s.conn = nil
+	_ = conn.SetWriteDeadline(time.Now().Add(commandTimeout))
+	return conn.Close()
 }

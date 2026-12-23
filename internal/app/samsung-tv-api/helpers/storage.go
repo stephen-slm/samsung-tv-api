@@ -2,12 +2,16 @@ package helpers
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io/ioutil"
-	"log"
+	"io"
 	"os"
-	"path"
 	"time"
+)
+
+const (
+	configFilename = ".samsung-remote-tv.json"
+	configMode     = 0o600
 )
 
 type Config struct {
@@ -16,45 +20,46 @@ type Config struct {
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
-func getConfigurationFilePath() string {
-	dirname, err := os.Getwd()
-
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	return path.Join(dirname, ".samsung-remote-tv.json")
-}
-
-func LoadConfiguration() Config {
-	file := getConfigurationFilePath()
-
-	var config Config
-	configFile, err := os.OpenFile(file, os.O_RDWR|os.O_CREATE, 700)
-	defer configFile.Close()
-
-	if err != nil {
-		fmt.Println(err.Error())
-		return Config{}
-	}
-
-	jsonParser := json.NewDecoder(configFile)
-
-	decodeErr := jsonParser.Decode(&config)
-	if decodeErr != nil {
-		return Config{}
-	}
-
-	return config
-}
-
-func SaveConfiguration(config *Config) error {
-	config.UpdatedAt = time.Now()
-	file, err := json.MarshalIndent(&config, "", "\t")
-
+// secureConfiguration fixes permissions on legacy files before they are opened.
+func secureConfiguration() error {
+	info, err := os.Lstat(configFilename)
 	if err != nil {
 		return err
 	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file", configFilename)
+	}
+	return os.Chmod(configFilename, configMode)
+}
 
-	return ioutil.WriteFile(getConfigurationFilePath(), file, 700)
+func LoadConfiguration() (Config, error) {
+	if err := secureConfiguration(); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return Config{}, nil
+		}
+		return Config{}, err
+	}
+	file, err := os.Open(configFilename)
+	if err != nil {
+		return Config{}, err
+	}
+	defer file.Close()
+
+	var config Config
+	if err := json.NewDecoder(file).Decode(&config); err != nil && !errors.Is(err, io.EOF) {
+		return Config{}, fmt.Errorf("read TV configuration: %w", err)
+	}
+	return config, nil
+}
+
+func SaveConfiguration(config *Config) error {
+	if err := secureConfiguration(); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	config.UpdatedAt = time.Now()
+	data, err := json.MarshalIndent(config, "", "\t")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(configFilename, data, configMode)
 }

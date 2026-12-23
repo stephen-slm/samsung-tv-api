@@ -1,10 +1,9 @@
 package http
 
 import (
-	"crypto/tls"
+	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"log"
 	"net/http"
 	"net/url"
@@ -12,51 +11,47 @@ import (
 	"time"
 )
 
+var defaultClient = &http.Client{Transport: &http.Transport{}}
+
 type SamsungRestClient struct {
 	BaseUrl func(string) *url.URL
+	// Client is optional and can supply custom TLS verification. Requests
+	// are bounded even when this client does not declare its own timeout.
+	Client *http.Client
 }
 
-// makeRestRequest will send a API http call to the given endpoint (base url + endpoint)
-// based on the given method. output will be the binding JSON output of the request.
-//
-// TODO
-// 	* support binding to a non 200 response or determine the error message returned and use it in the error response
 func (s *SamsungRestClient) makeRestRequest(endpoint, method string, output interface{}) error {
-	u := s.BaseUrl(endpoint).String()
-
-	log.Printf("rest url %s\n", u)
-
-	client := &http.Client{
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
-		},
-		Timeout: time.Duration(200) * time.Millisecond,
-	}
-
-	req, err := http.NewRequest(strings.ToUpper(method), u, nil)
-	req.Header.Set("Content-Type", "application/json")
-
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, strings.ToUpper(method), s.BaseUrl(endpoint).String(), nil)
 	if err != nil {
 		return err
 	}
+	req.Header.Set("Content-Type", "application/json")
 
-	resp, clientErr := client.Do(req)
-
-	if clientErr != nil {
-		return clientErr
+	client := s.Client
+	if client == nil {
+		client = defaultClient
 	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
 
-	defer func(Body io.ReadCloser) {
-		_ = Body.Close()
-	}(resp.Body)
-
-	return json.NewDecoder(resp.Body).Decode(&output)
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("TV REST %s returned %s", req.Method, resp.Status)
+	}
+	if resp.StatusCode == http.StatusNoContent && req.Method != http.MethodGet {
+		return nil
+	}
+	return json.NewDecoder(resp.Body).Decode(output)
 }
 
 // GetDeviceInfo returns the related Tv information via the rest api
 //
 // TODO
-// 	* This has to been tested with any bad input, should be regarded as not stable.
+//   - This has to been tested with any bad input, should be regarded as not stable.
 func (s *SamsungRestClient) GetDeviceInfo() (DeviceResponse, error) {
 	log.Println("Get device info via rest api")
 
@@ -70,7 +65,7 @@ func (s *SamsungRestClient) GetDeviceInfo() (DeviceResponse, error) {
 // It will use the provided application id to send via the rest api.
 //
 // TODO
-// 	* This has to been tested with any bad input, should be regarded as not stable.
+//   - This has to been tested with any bad input, should be regarded as not stable.
 func (s *SamsungRestClient) GetApplicationStatus(appId string) (ApplicationResponse, error) {
 	log.Println("Getting applications info via rest api")
 
@@ -84,7 +79,7 @@ func (s *SamsungRestClient) GetApplicationStatus(appId string) (ApplicationRespo
 // by using the provided application id.
 //
 // TODO
-// 	* This has to been tested with any bad input, should be regarded as not stable.
+//   - This has to been tested with any bad input, should be regarded as not stable.
 func (s *SamsungRestClient) RunApplication(appId string) (interface{}, error) {
 	log.Println("Run application via rest api")
 
@@ -98,8 +93,8 @@ func (s *SamsungRestClient) RunApplication(appId string) (interface{}, error) {
 // by using the provided application id.
 //
 // TODO
-// 	* This requires to be tested, it has not been ran to close any applications yet.
-// 	* This has to been tested with any bad input, should be regarded as not stable.
+//   - This requires to be tested, it has not been ran to close any applications yet.
+//   - This has to been tested with any bad input, should be regarded as not stable.
 func (s *SamsungRestClient) CloseApplication(appId string) (interface{}, error) {
 	log.Println("Close application via rest api")
 
@@ -113,8 +108,8 @@ func (s *SamsungRestClient) CloseApplication(appId string) (interface{}, error) 
 // by using the provided application id.
 //
 // TODO
-// 	* This requires to be tested, it has not been ran to install any applications yet.
-// 	* This has to been tested with any bad input, should be regarded as not stable.
+//   - This requires to be tested, it has not been ran to install any applications yet.
+//   - This has to been tested with any bad input, should be regarded as not stable.
 func (s *SamsungRestClient) InstallApplication(appId string) (interface{}, error) {
 	log.Println("Install application via rest api")
 

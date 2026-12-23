@@ -1,36 +1,45 @@
 package main
 
 import (
-	"github.com/stephensli/samsung-tv-api/internal/app/samsung-tv-api/helpers"
-	samsung_tv_api "github.com/stephensli/samsung-tv-api/pkg/samsung-tv-api"
+	"errors"
 	"log"
+	"os"
+
+	"github.com/stephensli/samsung-tv-api/internal/app/samsung-tv-api/helpers"
+	samsungtv "github.com/stephensli/samsung-tv-api/pkg/samsung-tv-api"
 )
 
 func main() {
-	config := helpers.LoadConfiguration()
+	if err := run(); err != nil {
+		log.Fatal(err)
+	}
+}
 
-	c := samsung_tv_api.NewSamsungTvWebSocket(
-		"192.168.1.188",
-		config.Token,
-		8002,
-		500,
-		"stephenLaptop",
-		true)
-
-	device, err := c.Rest.GetDeviceInfo()
-
+func run() error {
+	host := os.Getenv("SAMSUNG_TV_HOST")
+	if host == "" {
+		return errors.New("set SAMSUNG_TV_HOST to the TV's IP address or hostname")
+	}
+	config, err := helpers.LoadConfiguration()
 	if err != nil {
-		log.Fatalln(err)
+		return err
 	}
 
-	updatedToken := c.GetToken()
-
-	if updatedToken != "" && updatedToken != config.Token {
-		config.Token = updatedToken
+	var options []samsungtv.Option
+	if fingerprint := os.Getenv("SAMSUNG_TV_CERT_SHA256"); fingerprint != "" {
+		options = append(options, samsungtv.WithCertificateFingerprint(fingerprint))
 	}
+	tv, err := samsungtv.NewSamsungTvWebSocket(host, config.Token, 8002, 500, "Go TV Remote", true, options...)
+	if err != nil {
+		return err
+	}
+	defer tv.Disconnect()
 
+	device, err := tv.Rest.GetDeviceInfo()
+	if err != nil {
+		return err
+	}
+	config.Token = tv.GetToken()
 	config.Mac = device.Device.WifiMac
-	_ = helpers.SaveConfiguration(&config)
-
-	_ = c.Disconnect()
+	return helpers.SaveConfiguration(&config)
 }
